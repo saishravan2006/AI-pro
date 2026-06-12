@@ -126,45 +126,66 @@ def clean_email(value: str) -> str:
     return value.strip().lower()
 
 
+# Pre-compiled regex to detect already-correct ISO dates → skip dateutil for these
+_ISO_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
+
+
 def clean_date(value: str) -> str:
     """
     Parse any date string in the dataset and return ISO 8601 (YYYY-MM-DD).
 
     Formats handled:
-      2026-03-22      → already ISO
-      15/03/2026      → DD/MM/YYYY  (dayfirst=True resolves this)
-      Apr 10, 2026    → text month, two-digit day
-      Mar 6, 2026     → text month, single-digit day
+      2026-03-22      → already ISO (short-circuited, no dateutil needed)
+      15/03/2026      → DD/MM/YYYY  (dayfirst=True)
+      03/04/2026      → DD/MM/YYYY  (dayfirst=True → April 3, not March 4)
+      Apr 10, 2026    → text month, two-digit day (unambiguous)
+      Mar 6, 2026     → text month, single-digit day (unambiguous)
 
     On failure the raw string is kept so the validation step can flag it.
     """
     if not isinstance(value, str) or value.strip() == "":
         return value
+    v = value.strip()
+    # Short-circuit: already in YYYY-MM-DD — return as-is, no parsing needed
+    if _ISO_RE.match(v):
+        return v
     try:
-        parsed = date_parser.parse(value.strip(), dayfirst=True)
+        # dayfirst=True: for ambiguous DD/MM vs MM/DD slash dates, prefer DD first
+        parsed = date_parser.parse(v, dayfirst=True)
         return parsed.strftime("%Y-%m-%d")
     except (ValueError, OverflowError):
-        return value.strip()
+        return v
 
 
 def clean_amount(value: str) -> float:
     """
     Convert a messy monetary string to a plain float.
-      'Rs. 3499'  →  3499.0
+      'Rs. 3499'  →  3499.0   (dot after Rs must be stripped too)
+      'Rs 3499'   →  3499.0
       'INR 1299'  →  1299.0
       '9,999'     →  9999.0
       '3449.00'   →  3449.0
+
+    BUG FIXED: the previous version used \b word boundaries around 'Rs\.?'
+    which caused 'Rs. 3499' to only strip 'Rs' (the \b fails after the dot
+    because dot→space is non-word to non-word, so it backtracks and drops
+    the dot from the match), leaving '. 3499' → '.3499' → 0.3499.
+    Fix: drop \b entirely — match currency literals directly, no boundaries.
     """
     if not isinstance(value, str) or value.strip() == "":
         return float("nan")
 
     raw = value.strip()
-    # Remove currency words / codes
+
+    # ── Strip currency codes/words (NO word-boundary anchors) ────────────────
+    # The pattern covers the full prefix including an optional trailing dot.
+    # Order matters: longer tokens (INR, USD …) before shorter ones (Rs).
     raw = re.sub(
-        r'\b(Rs\.?|INR|USD|GBP|EUR|AED|SGD)\b', '',
-        raw, flags=re.IGNORECASE
+        r'INR|USD|GBP|EUR|AED|SGD|Rs\.?|₹|\$|£|€',
+        '', raw, flags=re.IGNORECASE
     )
-    # Remove everything that isn't a digit, decimal point, or minus sign
+
+    # ── Remove everything that isn't a digit, decimal point, or minus ────────
     raw = re.sub(r'[^\d.\-]', '', raw).strip()
 
     if raw in ("", "."):
